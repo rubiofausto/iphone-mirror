@@ -1,0 +1,9 @@
+# 编译输出和发布包
+build/
+dist/
+
+# 投屏内核（体积大，按 README 说明自行下载）
+vendor/
+
+# 本地预览和分析
+preview/

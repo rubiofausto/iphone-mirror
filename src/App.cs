@@ -1079,7 +1079,22 @@ class Engine
     readonly List<DateTime> restarts = new List<DateTime>();
     public event Action<string> Line;
 
-    public Engine(string name) { this.name = name.Replace("\"", "").Trim(); }
+    // 外层按空格拆参数、不认引号，名字里的空格换成不换行空格（手机上看起来一样）
+    public Engine(string name) { this.name = name.Replace("\"", "").Trim().Replace(' ', '\u00A0'); }
+    bool softDecode;   // 显卡硬解出错后改用软件解码
+
+    void OnOutput(string s)
+    {
+        if (s == null) return;
+        if (Line != null) Line(s);
+        // 显卡不支持 D3D11 硬解（虚拟机、远程桌面、很老的显卡）时管线报错：改软件解码重启内核
+        if (!softDecode && s.Contains("GStreamer error (video)"))
+        {
+            softDecode = true;
+            Log.Write("显卡解码出错，改用软件解码并重启内核");
+            try { if (proc != null && !proc.HasExited) proc.Kill(); } catch { }
+        }
+    }
 
     public int Pid { get { try { return proc != null && !proc.HasExited ? proc.Id : 0; } catch { return 0; } } }
 
@@ -1093,8 +1108,9 @@ class Engine
             MessageBox.Show("缺少 engine 文件夹，请把它和程序放在一起。", "iPhone 投屏");
             return;
         }
-        WriteConfig();
+        string rc = WriteConfig();
         EnsureFirewall(exe);
+        EnsureBonjour();
         KillStale(exe);
         job = Native.CreateKillOnCloseJob();
 
@@ -1108,9 +1124,11 @@ class Engine
             StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = EngineDir
         };
+        // 内核自己的配置文件放在用户目录（程序文件夹可能只读）；用环境变量指定，路径里有空格也没关系
+        if (rc != null) psi.EnvironmentVariables["UXPLAYRC"] = rc;
         proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null && Line != null) Line(e.Data); };
-        proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null && Line != null) Line(e.Data); };
+        proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { OnOutput(e.Data); };
+        proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { OnOutput(e.Data); };
         proc.Exited += delegate
         {
             int code = 0;
@@ -1133,27 +1151,30 @@ class Engine
     }
 
     // 内核从这里读取启动参数
-    void WriteConfig()
+    string WriteConfig()
     {
+        string rc = null;
         try
         {
             string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "leapbtw", "uxplay-windows");
             Directory.CreateDirectory(dir);
             // 按时间戳匀速出帧（默认 vsync）更顺滑；-d 1 只输出关键调试信息，不逐帧打印
-            string n = name.Contains(" ") ? "\"" + name + "\"" : name;
             // 测量模式（--measure）：完整调试输出，记录每一帧的到达时间
             bool measure = Array.IndexOf(Environment.GetCommandLineArgs(), "--measure") >= 0;
             // 固定用 D3D11 硬解+显示：默认自动选的 D3D12 在部分显卡上会黑屏、卡在第一帧或掉帧
             // （显示组件写在 uxplay.rc 里；renderer_mode 必须是 auto，否则外层会追加自己的 -vs 把它覆盖）
             // -s 3840x2160：默认 1920x1080 时竖屏只发 498x1080，放大到窗口会糊；声明 4K 屏让手机按更高分辨率发
-            // -rc：显示组件的设置带空格，arguments.txt 会被外层按空格拆开，所以写进内核自己的配置文件（相对内核工作目录）
-            string args = "-n " + n + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 -vd d3d11h264dec -rc uxplay.rc " + (measure ? "-d" : "-d 1");
+            // 显示组件的设置带空格，arguments.txt 会被外层按空格拆开，所以写进内核自己的配置文件（见 Start 里的 UXPLAYRC）
+            // 硬解出错后改用 -avdec 软件解码
+            string args = "-n " + name + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 " + (softDecode ? "-avdec " : "-vd d3d11h264dec ") + (measure ? "-d" : "-d 1");
             File.WriteAllText(System.IO.Path.Combine(dir, "arguments.txt"), args, new UTF8Encoding(false));
             // async=false：手机解锁恢复推流时，内核只等 0.1 秒就读时间基准；显示组件若在等第一帧，读到的是锁屏前的旧值，
             // 之后每帧都被推迟“锁屏时长”才显示（画面卡住）。不等待则状态立即切换，时间基准正确
             // max-lateness=-1 qos=false：手机锁屏期间自己的时钟会慢 0.5~1.5 秒，解锁后每帧都“迟到”，默认会被全部丢弃（画面卡死）；
             // 改成迟到的帧照样立即显示。正常时帧都提前到，仍按时间戳匀速显示
-            File.WriteAllText(System.IO.Path.Combine(EngineDir, "uxplay.rc"), "vs \"d3d11videosink async=false max-lateness=-1 qos=false\"\n", new UTF8Encoding(false));
+            string rcPath = System.IO.Path.Combine(dir, "uxplay.rc");
+            File.WriteAllText(rcPath, "vs \"d3d11videosink async=false max-lateness=-1 qos=false\"\n", new UTF8Encoding(false));
+            rc = rcPath;
             using (var k = Registry.CurrentUser.CreateSubKey(@"Software\leapbtw\uxplay-windows"))
             {
                 k.SetValue("ble_enabled", "false");
@@ -1161,7 +1182,48 @@ class Engine
                 k.SetValue("force_fs_enabled", "false");
             }
         }
-        catch { }
+        catch (Exception ex) { Log.Write("写内核配置失败: " + ex.Message); }
+        return rc;
+    }
+
+    // 手机靠 Bonjour（mDNS）找到电脑。没装时内核会弹英文提示，但内核弹窗会被外壳自动关掉，内核随即退出。
+    // 所以由外壳先检查：没装，或装了但程序文件已不存在（比如旧版本文件夹被删）→ 用中文说明后安装
+    static bool bonjourChecked;
+    static void EnsureBonjour()
+    {
+        if (bonjourChecked) return;
+        bonjourChecked = true;
+        const string svc = "Bonjour Service";
+        try
+        {
+            var q = Process.Start(new ProcessStartInfo("sc.exe", "qc \"" + svc + "\"")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.Default });
+            string info = q.StandardOutput.ReadToEnd();
+            q.WaitForExit();
+            bool installed = q.ExitCode == 0;
+            if (installed)
+            {
+                var m = Regex.Match(info, "BINARY_PATH_NAME\\s*:\\s*\"?([^\"\\r\\n]+?\\.exe)", RegexOptions.IgnoreCase);
+                if (!m.Success || File.Exists(m.Groups[1].Value)) { Log.Write("Bonjour 已安装"); return; }
+                Log.Write("Bonjour 程序文件不存在，重新安装: " + m.Groups[1].Value);
+            }
+            else Log.Write("未安装 Bonjour");
+
+            MessageBox.Show("手机要通过 Bonjour 服务才能找到这台电脑，现在需要安装（或修复）它。\n\n点“确定”后 Windows 会请求管理员权限，请选“是”。",
+                "iPhone 投屏", MessageBoxButton.OK, MessageBoxImage.Information);
+            string responder = System.IO.Path.Combine(EngineDir, "mDNSResponder.exe");
+            string cmd = (installed ? "sc delete \"" + svc + "\" & " : "")
+                + "\"" + responder + "\" -install & sc config \"" + svc + "\" start= auto & sc start \"" + svc + "\"";
+            var p = Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + cmd + "\"")
+                { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+            p.WaitForExit();
+            Log.Write("Bonjour 安装结果 " + p.ExitCode);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("Bonjour 未安装: " + ex.Message);
+            MessageBox.Show("没有安装 Bonjour 服务，手机会找不到这台电脑。\n重新打开本程序可以再次安装。", "iPhone 投屏");
+        }
     }
 
     // iPhone 连进来需要防火墙放行内核；没有规则就添加一次（会弹出 Windows 的确认框）
@@ -1170,7 +1232,8 @@ class Engine
     {
         if (firewallChecked) return;
         firewallChecked = true;
-        const string rule = "iPhone投屏";
+        // 很多电脑把 Wi-Fi 设成“公用网络”，只放行专用/域网络时手机连不上；规则只针对内核这一个程序
+        const string rule = "iPhone投屏（所有网络）";
         try
         {
             var check = Process.Start(new ProcessStartInfo("netsh", "advfirewall firewall show rule name=\"" + rule + "\" verbose")
@@ -1182,7 +1245,7 @@ class Engine
 
             Log.Write("添加防火墙规则");
             var add = Process.Start(new ProcessStartInfo("netsh",
-                "advfirewall firewall add rule name=\"" + rule + "\" dir=in action=allow enable=yes profile=private,domain program=\"" + exe + "\"")
+                "advfirewall firewall add rule name=\"" + rule + "\" dir=in action=allow enable=yes profile=any program=\"" + exe + "\"")
                 { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             add.WaitForExit();
             Log.Write("防火墙规则添加结果 " + add.ExitCode);

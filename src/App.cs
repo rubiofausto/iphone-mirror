@@ -154,6 +154,7 @@ class PhoneShell
     double ratio = 2556.0 / 1179.0;   // 长边 / 短边，默认 iPhone 15
     bool landscape;
     MirrorState state = MirrorState.Waiting;
+    bool streamStopped;   // 收到手机的停止推流包后为 true，直到重新开始推流
 
     Path bezelPath, edgePath, island, classicDeco, classicRing;
     Border hole, overlay, toolbar, pinBtn, toolbarHost, pinBadge;
@@ -888,7 +889,7 @@ class PhoneShell
             pulse.Stop();
             overlayIcon.Opacity = 0.85;
             overlayIcon.Data = IconLock;
-            overlayText.Text = "已锁定";
+            overlayText.Text = "手机已锁屏";
         }
     }
 
@@ -921,15 +922,18 @@ class PhoneShell
                     }
                     SetLandscape(land);
                 }
-                SetState(MirrorState.Streaming);
+                // 停止包里也带画面尺寸，不能当成开始推流
+                if (!streamStopped) SetState(MirrorState.Streaming);
             }
             else if (line.Contains("video stream is stopping"))
             {
+                // 手机锁屏：盖上“手机已锁屏”，不留最后一帧；之后真正断开才回到连接动画
                 if (state != MirrorState.Waiting) SetState(MirrorState.Locked);
             }
             else if (line.Contains("Received unencrypted codec packet"))
             {
-                if (state == MirrorState.Locked) SetState(MirrorState.Streaming);
+                // 头部 56/5e 是停止包，其余（如 16）是重新开始推流
+                streamStopped = line.Contains(" 56 01") || line.Contains(" 5e 01");
             }
             else if (line.Contains("Open connections: 0") || line.Contains("lost connection with client"))
             {
@@ -1140,14 +1144,20 @@ class Engine
             // 测量模式（--measure）：完整调试输出，记录每一帧的到达时间
             bool measure = Array.IndexOf(Environment.GetCommandLineArgs(), "--measure") >= 0;
             // 固定用 D3D11 硬解+显示：默认自动选的 D3D12 在部分显卡上会黑屏、卡在第一帧或掉帧
-            // （显示窗口由下面的 renderer_mode=d3d11 指定，内核外层会忽略参数里的 -vs）
+            // （显示组件写在 uxplay.rc 里；renderer_mode 必须是 auto，否则外层会追加自己的 -vs 把它覆盖）
             // -s 3840x2160：默认 1920x1080 时竖屏只发 498x1080，放大到窗口会糊；声明 4K 屏让手机按更高分辨率发
-            string args = "-n " + n + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 -vd d3d11h264dec " + (measure ? "-d" : "-d 1");
+            // -rc：显示组件的设置带空格，arguments.txt 会被外层按空格拆开，所以写进内核自己的配置文件（相对内核工作目录）
+            string args = "-n " + n + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 -vd d3d11h264dec -rc uxplay.rc " + (measure ? "-d" : "-d 1");
             File.WriteAllText(System.IO.Path.Combine(dir, "arguments.txt"), args, new UTF8Encoding(false));
+            // async=false：手机解锁恢复推流时，内核只等 0.1 秒就读时间基准；显示组件若在等第一帧，读到的是锁屏前的旧值，
+            // 之后每帧都被推迟“锁屏时长”才显示（画面卡住）。不等待则状态立即切换，时间基准正确
+            // max-lateness=-1 qos=false：手机锁屏期间自己的时钟会慢 0.5~1.5 秒，解锁后每帧都“迟到”，默认会被全部丢弃（画面卡死）；
+            // 改成迟到的帧照样立即显示。正常时帧都提前到，仍按时间戳匀速显示
+            File.WriteAllText(System.IO.Path.Combine(EngineDir, "uxplay.rc"), "vs \"d3d11videosink async=false max-lateness=-1 qos=false\"\n", new UTF8Encoding(false));
             using (var k = Registry.CurrentUser.CreateSubKey(@"Software\leapbtw\uxplay-windows"))
             {
                 k.SetValue("ble_enabled", "false");
-                k.SetValue("renderer_mode", "d3d11");
+                k.SetValue("renderer_mode", "auto");
                 k.SetValue("force_fs_enabled", "false");
             }
         }

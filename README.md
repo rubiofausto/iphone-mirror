@@ -6,7 +6,7 @@
 
 ## 下载使用
 
-1. 到本仓库的 [Releases](../../releases) 页面下载 `iPhone-Mirror-v1.0.zip`
+1. 到本仓库的 [Releases](../../releases) 页面下载 `iPhone-Mirror-v1.1.zip`
 2. 解压到任意文件夹，双击 `iPhone投屏.exe`
 3. 第一次打开时 Windows 会弹出防火墙提示，点「允许」
 4. iPhone 和电脑连同一个 Wi-Fi。从手机右上角往下滑，点「屏幕镜像」，选「我的电脑」

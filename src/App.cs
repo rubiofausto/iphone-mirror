@@ -1139,12 +1139,15 @@ class Engine
             string n = name.Contains(" ") ? "\"" + name + "\"" : name;
             // 测量模式（--measure）：完整调试输出，记录每一帧的到达时间
             bool measure = Array.IndexOf(Environment.GetCommandLineArgs(), "--measure") >= 0;
-            string args = "-n " + n + " -nh -nohold -reset 0 -fps 60 " + (measure ? "-d" : "-d 1");
+            // 固定用 D3D11 硬解+显示：默认自动选的 D3D12 在部分显卡上会黑屏、卡在第一帧或掉帧
+            // （显示窗口由下面的 renderer_mode=d3d11 指定，内核外层会忽略参数里的 -vs）
+            // -s 3840x2160：默认 1920x1080 时竖屏只发 498x1080，放大到窗口会糊；声明 4K 屏让手机按更高分辨率发
+            string args = "-n " + n + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 -vd d3d11h264dec " + (measure ? "-d" : "-d 1");
             File.WriteAllText(System.IO.Path.Combine(dir, "arguments.txt"), args, new UTF8Encoding(false));
             using (var k = Registry.CurrentUser.CreateSubKey(@"Software\leapbtw\uxplay-windows"))
             {
                 k.SetValue("ble_enabled", "false");
-                k.SetValue("renderer_mode", "auto");
+                k.SetValue("renderer_mode", "d3d11");
                 k.SetValue("force_fs_enabled", "false");
             }
         }
@@ -1160,11 +1163,12 @@ class Engine
         const string rule = "iPhone投屏";
         try
         {
-            var check = Process.Start(new ProcessStartInfo("netsh", "advfirewall firewall show rule name=\"" + rule + "\"")
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
-            check.StandardOutput.ReadToEnd();
+            var check = Process.Start(new ProcessStartInfo("netsh", "advfirewall firewall show rule name=\"" + rule + "\" verbose")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.Default });
+            string existing = check.StandardOutput.ReadToEnd();
             check.WaitForExit();
-            if (check.ExitCode == 0) { Log.Write("防火墙规则已存在"); return; }
+            // 规则要放行的是当前这个路径的内核；程序换了文件夹（新版本、测试版）就要再加一条
+            if (check.ExitCode == 0 && existing.IndexOf(exe, StringComparison.OrdinalIgnoreCase) >= 0) { Log.Write("防火墙规则已存在"); return; }
 
             Log.Write("添加防火墙规则");
             var add = Process.Start(new ProcessStartInfo("netsh",

@@ -22,4 +22,7 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 if (-not (Test-Path "$out\engine\uxplay-windows.exe")) {
     Copy-Item -Recurse -Force (Join-Path $root "vendor\uxplay") "$out\engine"
 }
+# 内核自带的 D3Dcompiler_47.dll 是 Win11 版，依赖新版 VC 运行库，Win10 上用 D3D11 时会弹“无法找到入口”；
+# 删掉后自动用系统自带的同名文件（Win10/11 都有）
+Remove-Item -Force -ErrorAction SilentlyContinue "$out\engine\D3Dcompiler_47.dll"
 "OK -> $out"

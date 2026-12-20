@@ -25,4 +25,23 @@ if (-not (Test-Path "$out\engine\uxplay-windows.exe")) {
 # 内核自带的 D3Dcompiler_47.dll 是 Win11 版，依赖新版 VC 运行库，Win10 上用 D3D11 时会弹“无法找到入口”；
 # 删掉后自动用系统自带的同名文件（Win10/11 都有）
 Remove-Item -Force -ErrorAction SilentlyContinue "$out\engine\D3Dcompiler_47.dll"
+
+# 内核补丁（只针对 uxplay-windows 2.0.0.1736 / UxPlay 1.73.6 的 video_process，先核对原始字节，对不上就停止）
+# 1) 每帧都按最新 NTP 校准的本地时间重算时钟偏移：手机深度休眠时时钟几乎停走，固定偏移会让解锁后的时间戳整体错位
+# 2) 修复“adjust timestamps”重试时把偏移再加一遍的 bug：那一帧会被排到极远的将来，后面画面全部卡死
+$exe = "$out\engine\uxplay-windows.exe"
+$bytes = [IO.File]::ReadAllBytes($exe)
+function Hex($s) { [byte[]]($s -split ' ' | ForEach-Object { [Convert]::ToByte($_, 16) }) }
+$patches = @(
+    @{ Off = 0xdac0; Old = (Hex "0f 84 9a 00 00 00");                New = (Hex "e9 9b 00 00 00 90") },
+    @{ Off = 0xdb45; Old = (Hex "48 8b 53 20 eb 91 0f 1f 44 00 00"); New = (Hex "48 8b 53 20 48 8b 44 24 28 eb 8c") }
+)
+$changed = $false
+foreach ($p in $patches) {
+    $cur = $bytes[$p.Off..($p.Off + $p.Old.Length - 1)]
+    if (-not (Compare-Object $cur $p.New -SyncWindow 0)) { continue }                  # 已打过
+    if (Compare-Object $cur $p.Old -SyncWindow 0) { throw ("内核版本不符，补丁位置 0x{0:x} 的字节对不上" -f $p.Off) }
+    [Array]::Copy($p.New, 0, $bytes, $p.Off, $p.New.Length); $changed = $true
+}
+if ($changed) { [IO.File]::WriteAllBytes($exe, $bytes); "内核补丁已应用" }
 "OK -> $out"

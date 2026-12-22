@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
@@ -21,6 +22,10 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Path = System.Windows.Shapes.Path;
+
+[assembly: AssemblyTitle("iPhone 投屏")]
+[assembly: AssemblyProduct("iPhone 投屏")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 static class Program
 {

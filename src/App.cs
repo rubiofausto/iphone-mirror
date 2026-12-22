@@ -30,7 +30,14 @@ static class Program
         bool created;
         bool isDemo = Array.IndexOf(args, "--demo") >= 0;
         var mutex = new Mutex(true, isDemo ? "Local\\iPhoneMirrorShellDemo" : "Local\\iPhoneMirrorShell", out created);
-        if (!created) return;
+        const string showName = "Local\\iPhoneMirrorShellShow";
+        if (!created)
+        {
+            // 已经在运行：让它把窗口显示到前面
+            EventWaitHandle ev;
+            if (!isDemo && EventWaitHandle.TryOpenExisting(showName, out ev)) { Native.AllowSetForegroundWindow(-1); ev.Set(); }
+            return;
+        }
         Log.Init();
         AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log.Write("崩溃: " + e.ExceptionObject); PhoneShell.RemoveTray(); };
         AppDomain.CurrentDomain.ProcessExit += delegate { PhoneShell.RemoveTray(); };
@@ -43,6 +50,11 @@ static class Program
         };
         var shell = new PhoneShell(Array.IndexOf(args, "--demo") >= 0);
         shell.Start();
+        if (!isDemo)
+        {
+            var show = new EventWaitHandle(false, EventResetMode.AutoReset, showName);
+            ThreadPool.RegisterWaitForSingleObject(show, delegate { app.Dispatcher.BeginInvoke(new Action(shell.ShowWindow)); }, null, -1, false);
+        }
         app.Run();
         GC.KeepAlive(mutex);
     }
@@ -96,9 +108,12 @@ class Settings
     // 没有保存过位置（NaN）时放在主显示器右侧居中
     public double Left = double.NaN, Top = double.NaN, Short = 555;
     public bool Topmost = false;
-    public double Volume = 0.19;
+    public double Volume = 0.5;
     public double Ratio = 2556.0 / 1179.0;   // 上次连接机型的屏幕长宽比
     public string Name = "我的电脑";
+    public bool PasswordOn = false;
+    public string Password = "";      // 4 位数字
+    public bool HighQuality = true;
 
     static string Dir { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "iPhone投屏"); } }
     static string FilePath { get { return System.IO.Path.Combine(Dir, "settings.ini"); } }
@@ -123,9 +138,13 @@ class Settings
                 else if (k == "volume" && num) s.Volume = Math.Max(0, Math.Min(1, d));
                 else if (k == "ratio" && num && d > 1.2 && d < 3) s.Ratio = d;
                 else if (k == "name" && v.Length > 0) s.Name = v;
+                else if (k == "password_on") s.PasswordOn = v == "1";
+                else if (k == "password" && Regex.IsMatch(v, "^[0-9]{4}$")) s.Password = v;
+                else if (k == "quality") s.HighQuality = v != "low";
             }
         }
         catch { }
+        if (s.Password.Length == 0) s.PasswordOn = false;
         return s;
     }
 
@@ -137,7 +156,8 @@ class Settings
             var ci = System.Globalization.CultureInfo.InvariantCulture;
             File.WriteAllText(FilePath,
                 "left=" + Left.ToString(ci) + "\r\ntop=" + Top.ToString(ci) + "\r\nsize=" + Short.ToString(ci) +
-                "\r\ntopmost=" + (Topmost ? "1" : "0") + "\r\nvolume=" + Volume.ToString(ci) + "\r\nratio=" + Ratio.ToString(ci) + "\r\nname=" + Name + "\r\n", new UTF8Encoding(false));
+                "\r\ntopmost=" + (Topmost ? "1" : "0") + "\r\nvolume=" + Volume.ToString(ci) + "\r\nratio=" + Ratio.ToString(ci) + "\r\nname=" + Name +
+                "\r\npassword_on=" + (PasswordOn ? "1" : "0") + "\r\npassword=" + Password + "\r\nquality=" + (HighQuality ? "high" : "low") + "\r\n", new UTF8Encoding(false));
         }
         catch { }
     }
@@ -225,6 +245,7 @@ class PhoneShell
                 else if (a == "s=4") SetState(MirrorState.Lost);
                 else if (a == "s=5") { errorText = Engine.BonjourError; SetState(MirrorState.Error); }
                 else if (a == "land") SetLandscape(true);
+                else if (a == "settings") ShowSettings();
                 else if (a == "toolbar") FadeToolbar(true);
                 else if (a == "vol") ShowVolume(true);
                 else if (a == "pin") { cfg.Topmost = true; UpdatePinLook(); }
@@ -233,7 +254,7 @@ class PhoneShell
             return;
         }
         BuildTray();
-        engine = new Engine(cfg.Name);
+        engine = new Engine(cfg);
         engine.Line += OnEngineLine;
         engine.Failed += delegate(string msg)
         {
@@ -416,9 +437,12 @@ class PhoneShell
         pinBtn = IconButton(PinIcon, "置顶", TogglePin);
         bar.Children.Add(pinBtn);
         bar.Children.Add(IconButton("M20,12 A8,8 0 1 1 17.7,6.3 M20,4 L20,8 L16,8", "旋转", delegate { SetLandscape(!landscape); }));
+        bar.Children.Add(IconButton(SettingsIcon, "设置", ShowSettings));
         bar.Children.Add(IconButton("M6,6 L18,18 M18,6 L6,18", "关闭", delegate { Quit(); }));
         toolbar.Child = bar;
-        hostGrid.Children.Add(toolbar);
+        // 窗口很小时工具条整体缩小，按钮不会被挤出去
+        hostGrid.Children.Add(new Viewbox { Child = toolbar, StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom });
 
         // 置顶时常驻的小蓝图钉（工具条收起后也能看出正在置顶）
         pinBadge = new Border
@@ -463,6 +487,23 @@ class PhoneShell
     }
 
     const string PinIcon = "M12,17 L12,22 M9,3 L15,3 L14,9 L17,13 L7,13 L10,9 Z";
+
+    const string SettingsIcon = "M3,7 L13,7 M19,7 L21,7 M3,17 L5,17 M11,17 L21,17 M13,7 A3,3 0 1 0 19,7 A3,3 0 1 0 13,7 M5,17 A3,3 0 1 0 11,17 A3,3 0 1 0 5,17";
+
+    SettingsWindow settingsWin;
+    void ShowSettings()
+    {
+        if (settingsWin != null) { settingsWin.Activate(); return; }
+        settingsWin = new SettingsWindow(cfg, engine, delegate { return state == MirrorState.Streaming; }, delegate { pickName.Text = " " + cfg.Name; });
+        settingsWin.Owner = shell;
+        settingsWin.Closed += delegate { settingsWin = null; };
+        // 放在手机窗口中间，并保证不超出当前显示器
+        double k = DpiScale(), cx = shell.Left + OW / 2, cy = shell.Top + TopBar + OH / 2;
+        var scr = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)(cx * k), (int)(cy * k))).WorkingArea;
+        settingsWin.Left = Math.Max(scr.Left / k, Math.Min(scr.Right / k - settingsWin.Width, cx - settingsWin.Width / 2));
+        settingsWin.Top = Math.Max(scr.Top / k, Math.Min(scr.Bottom / k - settingsWin.Height, cy - settingsWin.Height / 2));
+        settingsWin.Show();
+    }
 
     Border IconButton(string geometry, string tip, Action onClick)
     {
@@ -742,6 +783,7 @@ class PhoneShell
     int guideStep;
     Ellipse swipeDot, tapDot1, tapDot2;
     Border pickRow;
+    TextBlock pickName;
     Path pickCheck;
 
     static SolidColorBrush Rgb(byte r, byte g, byte b, byte a = 255) { return new SolidColorBrush(Color.FromArgb(a, r, g, b)); }
@@ -821,7 +863,8 @@ class PhoneShell
         DockPanel.SetDock(pickCheck, Dock.Right);
         row.Children.Add(pickCheck);
         row.Children.Add(Icon("M4.5,4 L19.5,4 A2,2 0 0 1 21.5,6 L21.5,15 A2,2 0 0 1 19.5,17 L4.5,17 A2,2 0 0 1 2.5,15 L2.5,6 A2,2 0 0 1 4.5,4 Z M8,20.5 L16,20.5", 11, Brushes.White, 1.6));
-        row.Children.Add(new TextBlock { Text = " " + cfg.Name, Foreground = Brushes.White, FontSize = 8.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = new FontFamily("Microsoft YaHei UI") });
+        pickName = new TextBlock { Text = " " + cfg.Name, Foreground = Brushes.White, FontSize = 8.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = new FontFamily("Microsoft YaHei UI") };
+        row.Children.Add(pickName);
         pickRow.Child = row;
         sv.Children.Add(pickRow);
         sheet.Child = sv;
@@ -1084,18 +1127,19 @@ class PhoneShell
                 Visible = true
             };
             var menu = new System.Windows.Forms.ContextMenuStrip();
-            menu.Items.Add("显示窗口", null, delegate { ShowWindowFromTray(); });
+            menu.Items.Add("显示窗口", null, delegate { ShowWindow(); });
+            menu.Items.Add("设置", null, delegate { ShowWindow(); ShowSettings(); });
             menu.Items.Add("退出", null, delegate { Quit(); });
             Tray.ContextMenuStrip = menu;
             Tray.MouseClick += delegate(object s, System.Windows.Forms.MouseEventArgs e)
             {
-                if (e.Button == System.Windows.Forms.MouseButtons.Left) ShowWindowFromTray();
+                if (e.Button == System.Windows.Forms.MouseButtons.Left) ShowWindow();
             };
         }
         catch (Exception ex) { Log.Write("托盘图标失败: " + ex.Message); }
     }
 
-    void ShowWindowFromTray()
+    public void ShowWindow()
     {
         if (host.WindowState == WindowState.Minimized) host.WindowState = WindowState.Normal;
         host.Activate();
@@ -1134,10 +1178,11 @@ class PhoneShell
 // ---------- 内核进程管理 ----------
 class Engine
 {
-    readonly string name;
+    readonly Settings cfg;
     Process proc;
     IntPtr job;
-    bool stopping;
+    bool stopping, starting;
+    volatile bool restarting;   // 改了设置，主动重启
     readonly List<DateTime> restarts = new List<DateTime>();
     public event Action<string> Line;
     public event Action<string> Failed;   // 无法继续运行，参数是给用户看的原因
@@ -1155,8 +1200,17 @@ class Engine
         Start();
     }
 
+    // 让新设置生效。内核没在运行就直接启动
+    public void Restart()
+    {
+        if (Pid == 0) { Retry(); return; }
+        restarting = true;
+        try { proc.Kill(); } catch { restarting = false; }
+    }
+
     // 外层按空格拆参数、不认引号，名字里的空格换成不换行空格（手机上看起来一样）
-    public Engine(string name) { this.name = name.Replace("\"", "").Trim().Replace(' ', '\u00A0'); }
+    string ServerName { get { return cfg.Name.Replace("\"", "").Trim().Replace(' ', '\u00A0'); } }
+    public Engine(Settings cfg) { this.cfg = cfg; }
     bool softDecode;   // 显卡硬解出错后改用软件解码
 
     void OnOutput(string s)
@@ -1176,16 +1230,26 @@ class Engine
 
     static string EngineDir { get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine"); } }
 
+    static string EngineExe { get { return System.IO.Path.Combine(EngineDir, "uxplay-windows.exe"); } }
+
     public void Start()
     {
-        string exe = System.IO.Path.Combine(EngineDir, "uxplay-windows.exe");
+        // 自动重启和用户点“重试/保存”可能碰到一起，只启动一个
+        if (starting || Pid != 0) return;
+        starting = true;
+        try { StartCore(); } finally { starting = false; }
+    }
+
+    void StartCore()
+    {
+        string exe = EngineExe;
         if (!File.Exists(exe))
         {
             Fail("缺少 engine 文件夹\n请把它和程序放在一起");
             return;
         }
         string rc = WriteConfig();
-        EnsureFirewall(exe);
+        EnsureFirewall();
         if (!EnsureBonjour()) { Fail(BonjourError); return; }
         KillStale(exe);
         job = Native.CreateKillOnCloseJob();
@@ -1212,6 +1276,7 @@ class Engine
             Log.Write("内核退出，代码 " + code);
             if (Line != null) Line("Open connections: 0");
             if (stopping) return;
+            if (restarting) { restarting = false; Application.Current.Dispatcher.BeginInvoke(new Action(Start)); return; }
             // 3 分钟内反复退出就不再重启，避免死循环（有的错误要十几秒才退出一次）
             restarts.Add(DateTime.Now);
             restarts.RemoveAll(delegate(DateTime t) { return (DateTime.Now - t).TotalSeconds > 180; });
@@ -1243,7 +1308,8 @@ class Engine
             // 显示组件的设置带空格，arguments.txt 会被外层按空格拆开，所以写进内核自己的配置文件（见 Start 里的 UXPLAYRC）
             // 硬解出错后改用 -avdec 软件解码
             // -reset 150：手机失联 150 秒后断开、重新等待连接。不能更短：锁屏后手机也停发心跳，满约 2 分钟才自己断开
-            string args = "-n " + name + " -nh -nohold -reset 150 -s 3840x2160@60 -fps 60 " + (softDecode ? "-avdec " : "-vd d3d11h264dec ") + (measure ? "-d" : "-d 1");
+            string args = "-n " + ServerName + " -nh -nohold -reset 150 -s " + (cfg.HighQuality ? "3840x2160@60" : "1920x1080@60") + " -fps 60 "
+                + (cfg.PasswordOn ? "-pw " + cfg.Password + " " : "") + (softDecode ? "-avdec " : "-vd d3d11h264dec ") + (measure ? "-d" : "-d 1");
             File.WriteAllText(System.IO.Path.Combine(dir, "arguments.txt"), args, new UTF8Encoding(false));
             // async=false：手机解锁恢复推流时，内核只等 0.1 秒就读时间基准；显示组件若在等第一帧，读到的是锁屏前的旧值，
             // 之后每帧都被推迟“锁屏时长”才显示（画面卡住）。不等待则状态立即切换，时间基准正确
@@ -1268,7 +1334,7 @@ class Engine
     // 装了但没运行也一样找不到电脑，要启动它并设成开机自动运行。返回服务最终是否在运行
     const string BonjourService = "Bonjour Service";
 
-    static bool BonjourRunning(int waitSeconds)
+    public static bool BonjourRunning(int waitSeconds)
     {
         try
         {
@@ -1282,7 +1348,7 @@ class Engine
         catch { return false; }   // 没装，或等待超时
     }
 
-    static bool EnsureBonjour()
+    public static bool EnsureBonjour()
     {
         try
         {
@@ -1295,7 +1361,9 @@ class Engine
             {
                 var m = Regex.Match(info, "BINARY_PATH_NAME\\s*:\\s*\"?([^\"\\r\\n]+?\\.exe)", RegexOptions.IgnoreCase);
                 fileOk = !m.Success || File.Exists(m.Groups[1].Value);
-                if (fileOk && BonjourRunning(0)) { Log.Write("Bonjour 正在运行"); return true; }
+                // 开机自动启动时服务可能还没起来，等一等
+                bool booting = (uint)Environment.TickCount < 180000 && info.Contains("AUTO_START");
+                if (fileOk && BonjourRunning(booting ? 20 : 0)) { Log.Write("Bonjour 正在运行"); return true; }
                 Log.Write(fileOk ? "Bonjour 没有运行" : "Bonjour 程序文件不存在，重新安装: " + m.Groups[1].Value);
             }
             else Log.Write("未安装 Bonjour");
@@ -1322,36 +1390,50 @@ class Engine
     }
 
     // iPhone 连进来需要防火墙放行内核；没有规则就添加一次（会弹出 Windows 的确认框）
+    // 很多电脑把 Wi-Fi 设成“公用网络”，只放行专用/域网络时手机连不上；规则只针对内核这一个程序
+    const string FirewallRule = "iPhone投屏（所有网络）";
     static bool firewallChecked;
-    static void EnsureFirewall(string exe)
+    static void EnsureFirewall()
     {
         if (firewallChecked) return;
         firewallChecked = true;
-        // 很多电脑把 Wi-Fi 设成“公用网络”，只放行专用/域网络时手机连不上；规则只针对内核这一个程序
-        const string rule = "iPhone投屏（所有网络）";
+        if (FirewallOk()) { Log.Write("防火墙规则已存在"); return; }
+        if (!FixFirewall()) MessageBox.Show("没有放行网络，手机可能连不上这台电脑。\n可以在“设置 → 检测连接”里修复。", "iPhone 投屏");
+    }
+
+    public static bool FirewallOk()
+    {
         try
         {
-            var check = Process.Start(new ProcessStartInfo("netsh", "advfirewall firewall show rule name=\"" + rule + "\" verbose")
+            var check = Process.Start(new ProcessStartInfo("netsh", "advfirewall firewall show rule name=\"" + FirewallRule + "\" verbose")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.Default });
             string existing = check.StandardOutput.ReadToEnd();
             check.WaitForExit();
             // 规则要放行的是当前这个路径的内核；程序换了文件夹（新版本、测试版）就要再加一条
-            if (check.ExitCode == 0 && existing.IndexOf(exe, StringComparison.OrdinalIgnoreCase) >= 0) { Log.Write("防火墙规则已存在"); return; }
+            return check.ExitCode == 0 && existing.IndexOf(EngineExe, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+        catch (Exception ex) { Log.Write("防火墙检查失败: " + ex.Message); return false; }
+    }
 
-            Log.Write("添加防火墙规则");
-            var add = Process.Start(new ProcessStartInfo("netsh",
-                "advfirewall firewall add rule name=\"" + rule + "\" dir=in action=allow enable=yes profile=any program=\"" + exe + "\"")
+    public static bool FixFirewall()
+    {
+        try
+        {
+            // 先删掉针对这个内核的旧规则：用户在 Windows 弹窗里点过“取消”会留下阻止规则，它比放行规则优先
+            string netsh = "netsh advfirewall firewall ", program = " dir=in program=\"" + EngineExe + "\"";
+            var add = Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + netsh + "delete rule name=all" + program + " & "
+                + netsh + "add rule name=\"" + FirewallRule + "\" action=allow enable=yes profile=any" + program + "\"")
                 { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             add.WaitForExit();
             Log.Write("防火墙规则添加结果 " + add.ExitCode);
-            if (add.ExitCode == 0) return;
+            return add.ExitCode == 0;
         }
         catch (Exception ex)
         {
             // 用户在确认框点了“否”
             Log.Write("防火墙规则未添加: " + ex.Message);
+            return false;
         }
-        MessageBox.Show("没有放行网络，手机可能连不上这台电脑。\n重新打开本程序可以再次设置。", "iPhone 投屏");
     }
 
     static void KillStale(string exe)
@@ -1473,6 +1555,7 @@ static class Native
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);

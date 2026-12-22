@@ -14,7 +14,7 @@ if (-not (Test-Path $ico)) { python (Join-Path $root "tools\make_icon.py") }
 & "$fw\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 `
     "/out:$out\iPhone投屏.exe" "/win32icon:$ico" `
     /r:"$wpf\PresentationFramework.dll" /r:"$wpf\PresentationCore.dll" /r:"$wpf\WindowsBase.dll" `
-    /r:System.Xaml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+    /r:System.Xaml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll `
     (Join-Path $root "src\App.cs")
 if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 

@@ -4,7 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -45,7 +48,7 @@ static class Program
     }
 }
 
-enum MirrorState { Waiting, Streaming, Locked }
+enum MirrorState { Waiting, Streaming, Locked, Lost, Error }
 
 // 运行日志：%APPDATA%\iPhone投屏\app.log（上一次的保存为 app.prev.log）
 static class Log
@@ -90,8 +93,8 @@ static class Log
 
 class Settings
 {
-    // 默认值取自用户调好的窗口：主显示器右侧，屏幕宽 555，音量 19%（超出屏幕时自动改放右侧居中）
-    public double Left = 1979, Top = 112, Short = 555;
+    // 没有保存过位置（NaN）时放在主显示器右侧居中
+    public double Left = double.NaN, Top = double.NaN, Short = 555;
     public bool Topmost = false;
     public double Volume = 0.19;
     public double Ratio = 2556.0 / 1179.0;   // 上次连接机型的屏幕长宽比
@@ -163,6 +166,8 @@ class PhoneShell
     const double TopBar = 50;   // 手机上方放工具条的透明区高度
     Path overlayIcon;
     TextBlock overlayText;
+    Border retryBtn;
+    string errorText = "";
     Storyboard pulse;
 
     Engine engine;
@@ -217,6 +222,8 @@ class PhoneShell
             {
                 if (a == "s=2") SetState(MirrorState.Streaming);
                 else if (a == "s=3") SetState(MirrorState.Locked);
+                else if (a == "s=4") SetState(MirrorState.Lost);
+                else if (a == "s=5") { errorText = Engine.BonjourError; SetState(MirrorState.Error); }
                 else if (a == "land") SetLandscape(true);
                 else if (a == "toolbar") FadeToolbar(true);
                 else if (a == "vol") ShowVolume(true);
@@ -228,6 +235,10 @@ class PhoneShell
         BuildTray();
         engine = new Engine(cfg.Name);
         engine.Line += OnEngineLine;
+        engine.Failed += delegate(string msg)
+        {
+            shell.Dispatcher.BeginInvoke(new Action(delegate { errorText = msg; SetState(MirrorState.Error); }));
+        };
         engine.Start();
 
         finder = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
@@ -245,6 +256,37 @@ class PhoneShell
             }
         }) { IsBackground = true, Name = "volume" };
         vt.Start();
+        new Thread(WatchPhone) { IsBackground = true, Name = "watch" }.Start();
+    }
+
+    // 手机突然断网时内核很久才知道（输出还会攒一批才送来），画面会停在最后一帧。
+    // 所以投屏时外壳自己每秒 ping 一次手机：连续 5 次不通就提示连接中断，通了就恢复画面。
+    // 只有这部手机 ping 通过才判断，避免网络禁 ping 时误报。
+    volatile string phoneIp;
+    void WatchPhone()
+    {
+        string ip = null;
+        bool seen = false;
+        int fails = 0;
+        while (true)
+        {
+            Thread.Sleep(1000);
+            if (phoneIp != ip) { ip = phoneIp; seen = false; fails = 0; }
+            if (ip == null || (state != MirrorState.Streaming && state != MirrorState.Lost)) { fails = 0; continue; }
+            bool ok = false;
+            try { using (var p = new Ping()) ok = p.Send(ip, 1000).Status == IPStatus.Success; }
+            catch { }
+            if (ok) { seen = true; fails = 0; } else fails++;
+            var from = ok ? MirrorState.Lost : MirrorState.Streaming;
+            var to = ok ? MirrorState.Streaming : MirrorState.Lost;
+            if (state != from || (!ok && (!seen || fails < 5))) continue;
+            shell.Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (state != from) return;
+                Log.Write(to == MirrorState.Lost ? "手机连续 5 次没有回应，提示连接中断" : "手机恢复回应");
+                SetState(to);
+            }));
+        }
     }
 
     // ---------- 窗口搭建 ----------
@@ -308,9 +350,22 @@ class PhoneShell
             StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, HorizontalAlignment = HorizontalAlignment.Center };
         overlayText = new TextBlock { Foreground = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255)), FontSize = 13,
             Margin = new Thickness(0, 14, 0, 0), HorizontalAlignment = HorizontalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center,
             FontFamily = new FontFamily("Microsoft YaHei UI") };
+        sp.Margin = new Thickness(18, 0, 18, 0);
         sp.Children.Add(overlayIcon);
         sp.Children.Add(overlayText);
+        retryBtn = new Border { Background = Blue, CornerRadius = new CornerRadius(16), Padding = new Thickness(20, 6, 20, 7), Margin = new Thickness(0, 18, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center, Cursor = Cursors.Hand, Visibility = Visibility.Collapsed,
+            Child = new TextBlock { Text = "重试", Foreground = Brushes.White, FontSize = 13, FontFamily = new FontFamily("Microsoft YaHei UI") } };
+        retryBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+        retryBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            SetState(MirrorState.Waiting);
+            if (engine != null) engine.Retry();
+        };
+        sp.Children.Add(retryBtn);
         var ovGrid = new Grid();
         ovGrid.Children.Add(sp);
         guide = BuildGuide();
@@ -532,7 +587,8 @@ class PhoneShell
     double DpiScale()
     {
         var src = PresentationSource.FromVisual(shell);
-        return src != null && src.CompositionTarget != null ? src.CompositionTarget.TransformToDevice.M11 : 1.0;
+        if (src != null && src.CompositionTarget != null) return src.CompositionTarget.TransformToDevice.M11;
+        using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96.0;   // 窗口还没显示时用系统缩放
     }
 
     void PlaceInitial()
@@ -544,7 +600,8 @@ class PhoneShell
         bool ok = !double.IsNaN(cfg.Left) && !double.IsNaN(cfg.Top) &&
                   cfg.Left + 60 < vs.Right && cfg.Left + w - 60 > vs.Left && cfg.Top >= vs.Top - 10 && cfg.Top + 60 < vs.Bottom;
         if (!ok) { cfg.Left = wa.Right - w - 60; cfg.Top = wa.Top + TopBar + (wa.Height - TopBar - h) / 2; }
-        shell.Left = cfg.Left; shell.Top = cfg.Top - TopBar;   // cfg.Top 记的是手机顶边
+        // cfg.Top 记的是手机顶边。上次可能是横屏时退出的，竖屏打开要重新保证整个窗口都在屏幕里
+        Reposition(cfg.Left + w / 2, cfg.Top + h / 2);
     }
 
     // ---------- 布局 ----------
@@ -864,6 +921,8 @@ class PhoneShell
     static readonly Geometry IconWait = Geometry.Parse("M4.5,4 L19.5,4 A2,2 0 0 1 21.5,6 L21.5,15 A2,2 0 0 1 19.5,17 L4.5,17 A2,2 0 0 1 2.5,15 L2.5,6 A2,2 0 0 1 4.5,4 Z M8,20.5 L16,20.5");
     static readonly Geometry IconLock = Geometry.Parse("M7.5,11 L16.5,11 A2.5,2.5 0 0 1 19,13.5 L19,18.5 A2.5,2.5 0 0 1 16.5,21 L7.5,21 A2.5,2.5 0 0 1 5,18.5 L5,13.5 A2.5,2.5 0 0 1 7.5,11 Z M8,11 L8,7.5 A4,4 0 0 1 16,7.5 L16,11");
 
+    static readonly Geometry IconWarn = Geometry.Parse("M12,3.5 L22,20.5 L2,20.5 Z M12,10 L12,14.5 M12,17.3 L12,17.5");
+
     void SetState(MirrorState s)
     {
         state = s;
@@ -878,6 +937,7 @@ class PhoneShell
         bool waiting = s == MirrorState.Waiting;
         guide.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
         statusPanel.Visibility = waiting ? Visibility.Collapsed : Visibility.Visible;
+        retryBtn.Visibility = s == MirrorState.Error ? Visibility.Visible : Visibility.Collapsed;
         if (waiting) StartGuide(); else StopGuide();
         if (waiting)
         {
@@ -888,8 +948,8 @@ class PhoneShell
         {
             pulse.Stop();
             overlayIcon.Opacity = 0.85;
-            overlayIcon.Data = IconLock;
-            overlayText.Text = "手机已锁屏";
+            overlayIcon.Data = s == MirrorState.Locked ? IconLock : IconWarn;
+            overlayText.Text = s == MirrorState.Locked ? "手机已锁屏" : s == MirrorState.Lost ? "连接中断，等待手机恢复" : errorText;
         }
     }
 
@@ -899,6 +959,8 @@ class PhoneShell
     {
         if (line.Contains("bus message")) return;   // GStreamer 状态噪音，不记录
         Log.Write("[内核] " + line);
+        IPAddress addr;
+        if (line.StartsWith("Remote: ") && IPAddress.TryParse(line.Substring(8).Trim(), out addr)) phoneIp = addr.ToString();
         if (!(line.Contains("width_source") || line.Contains("video stream is stopping") || line.Contains("Received unencrypted codec packet")
               || line.Contains("Open connections: 0") || line.Contains("lost connection with client"))) return;
         shell.Dispatcher.BeginInvoke(new Action(delegate
@@ -948,7 +1010,7 @@ class PhoneShell
         if (videoHwnd != IntPtr.Zero && !Native.IsWindow(videoHwnd))
         {
             videoHwnd = IntPtr.Zero;
-            if (state == MirrorState.Streaming) SetState(MirrorState.Waiting);
+            if (state == MirrorState.Streaming || state == MirrorState.Lost) SetState(MirrorState.Waiting);
         }
         if (engine == null) return;
         int pid = engine.Pid;
@@ -1078,6 +1140,20 @@ class Engine
     bool stopping;
     readonly List<DateTime> restarts = new List<DateTime>();
     public event Action<string> Line;
+    public event Action<string> Failed;   // 无法继续运行，参数是给用户看的原因
+    public const string BonjourError = "手机找不到这台电脑\nBonjour 服务没有运行";
+
+    void Fail(string msg)
+    {
+        Log.Write("出错: " + msg.Replace("\n", "，"));
+        if (Failed != null) Failed(msg);
+    }
+
+    public void Retry()
+    {
+        restarts.Clear();
+        Start();
+    }
 
     // 外层按空格拆参数、不认引号，名字里的空格换成不换行空格（手机上看起来一样）
     public Engine(string name) { this.name = name.Replace("\"", "").Trim().Replace(' ', '\u00A0'); }
@@ -1105,12 +1181,12 @@ class Engine
         string exe = System.IO.Path.Combine(EngineDir, "uxplay-windows.exe");
         if (!File.Exists(exe))
         {
-            MessageBox.Show("缺少 engine 文件夹，请把它和程序放在一起。", "iPhone 投屏");
+            Fail("缺少 engine 文件夹\n请把它和程序放在一起");
             return;
         }
         string rc = WriteConfig();
         EnsureFirewall(exe);
-        EnsureBonjour();
+        if (!EnsureBonjour()) { Fail(BonjourError); return; }
         KillStale(exe);
         job = Native.CreateKillOnCloseJob();
 
@@ -1136,10 +1212,10 @@ class Engine
             Log.Write("内核退出，代码 " + code);
             if (Line != null) Line("Open connections: 0");
             if (stopping) return;
-            // 1 分钟内反复退出就不再重启，避免死循环
+            // 3 分钟内反复退出就不再重启，避免死循环（有的错误要十几秒才退出一次）
             restarts.Add(DateTime.Now);
-            restarts.RemoveAll(delegate(DateTime t) { return (DateTime.Now - t).TotalSeconds > 60; });
-            if (restarts.Count > 4) { Log.Write("内核频繁退出，停止重启"); return; }
+            restarts.RemoveAll(delegate(DateTime t) { return (DateTime.Now - t).TotalSeconds > 180; });
+            if (restarts.Count > 4) { Fail("投屏服务启动失败\n请重试或重启电脑"); return; }
             Thread.Sleep(2000);
             if (!stopping) Application.Current.Dispatcher.BeginInvoke(new Action(Start));
         };
@@ -1166,7 +1242,8 @@ class Engine
             // -s 3840x2160：默认 1920x1080 时竖屏只发 498x1080，放大到窗口会糊；声明 4K 屏让手机按更高分辨率发
             // 显示组件的设置带空格，arguments.txt 会被外层按空格拆开，所以写进内核自己的配置文件（见 Start 里的 UXPLAYRC）
             // 硬解出错后改用 -avdec 软件解码
-            string args = "-n " + name + " -nh -nohold -reset 0 -s 3840x2160@60 -fps 60 " + (softDecode ? "-avdec " : "-vd d3d11h264dec ") + (measure ? "-d" : "-d 1");
+            // -reset 150：手机失联 150 秒后断开、重新等待连接。不能更短：锁屏后手机也停发心跳，满约 2 分钟才自己断开
+            string args = "-n " + name + " -nh -nohold -reset 150 -s 3840x2160@60 -fps 60 " + (softDecode ? "-avdec " : "-vd d3d11h264dec ") + (measure ? "-d" : "-d 1");
             File.WriteAllText(System.IO.Path.Combine(dir, "arguments.txt"), args, new UTF8Encoding(false));
             // async=false：手机解锁恢复推流时，内核只等 0.1 秒就读时间基准；显示组件若在等第一帧，读到的是锁屏前的旧值，
             // 之后每帧都被推迟“锁屏时长”才显示（画面卡住）。不等待则状态立即切换，时间基准正确
@@ -1188,41 +1265,59 @@ class Engine
 
     // 手机靠 Bonjour（mDNS）找到电脑。没装时内核会弹英文提示，但内核弹窗会被外壳自动关掉，内核随即退出。
     // 所以由外壳先检查：没装，或装了但程序文件已不存在（比如旧版本文件夹被删）→ 用中文说明后安装
-    static bool bonjourChecked;
-    static void EnsureBonjour()
+    // 装了但没运行也一样找不到电脑，要启动它并设成开机自动运行。返回服务最终是否在运行
+    const string BonjourService = "Bonjour Service";
+
+    static bool BonjourRunning(int waitSeconds)
     {
-        if (bonjourChecked) return;
-        bonjourChecked = true;
-        const string svc = "Bonjour Service";
         try
         {
-            var q = Process.Start(new ProcessStartInfo("sc.exe", "qc \"" + svc + "\"")
+            using (var sc = new ServiceController(BonjourService))
+            {
+                if (sc.Status == ServiceControllerStatus.Stopped && waitSeconds == 0) return false;
+                sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(Math.Max(5, waitSeconds)));
+                return true;
+            }
+        }
+        catch { return false; }   // 没装，或等待超时
+    }
+
+    static bool EnsureBonjour()
+    {
+        try
+        {
+            var q = Process.Start(new ProcessStartInfo("sc.exe", "qc \"" + BonjourService + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.Default });
             string info = q.StandardOutput.ReadToEnd();
             q.WaitForExit();
-            bool installed = q.ExitCode == 0;
+            bool installed = q.ExitCode == 0, fileOk = false;
             if (installed)
             {
                 var m = Regex.Match(info, "BINARY_PATH_NAME\\s*:\\s*\"?([^\"\\r\\n]+?\\.exe)", RegexOptions.IgnoreCase);
-                if (!m.Success || File.Exists(m.Groups[1].Value)) { Log.Write("Bonjour 已安装"); return; }
-                Log.Write("Bonjour 程序文件不存在，重新安装: " + m.Groups[1].Value);
+                fileOk = !m.Success || File.Exists(m.Groups[1].Value);
+                if (fileOk && BonjourRunning(0)) { Log.Write("Bonjour 正在运行"); return true; }
+                Log.Write(fileOk ? "Bonjour 没有运行" : "Bonjour 程序文件不存在，重新安装: " + m.Groups[1].Value);
             }
             else Log.Write("未安装 Bonjour");
 
-            MessageBox.Show("手机要通过 Bonjour 服务才能找到这台电脑，现在需要安装（或修复）它。\n\n点“确定”后 Windows 会请求管理员权限，请选“是”。",
+            MessageBox.Show("手机要通过 Bonjour 服务才能找到这台电脑，现在需要" + (fileOk ? "启动它，并设为开机自动运行" : "安装（或修复）它") + "。\n\n点“确定”后 Windows 会请求管理员权限，请选“是”。",
                 "iPhone 投屏", MessageBoxButton.OK, MessageBoxImage.Information);
             string responder = System.IO.Path.Combine(EngineDir, "mDNSResponder.exe");
-            string cmd = (installed ? "sc delete \"" + svc + "\" & " : "")
-                + "\"" + responder + "\" -install & sc config \"" + svc + "\" start= auto & sc start \"" + svc + "\"";
+            string cmd = (installed && !fileOk ? "sc delete \"" + BonjourService + "\" & " : "")
+                + (fileOk ? "" : "\"" + responder + "\" -install & ")
+                + "sc config \"" + BonjourService + "\" start= auto & sc start \"" + BonjourService + "\"";
             var p = Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + cmd + "\"")
                 { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             p.WaitForExit();
-            Log.Write("Bonjour 安装结果 " + p.ExitCode);
+            bool ok = BonjourRunning(10);
+            Log.Write("Bonjour 处理结果 " + p.ExitCode + (ok ? "，已运行" : "，仍未运行"));
+            return ok;
         }
         catch (Exception ex)
         {
-            Log.Write("Bonjour 未安装: " + ex.Message);
-            MessageBox.Show("没有安装 Bonjour 服务，手机会找不到这台电脑。\n重新打开本程序可以再次安装。", "iPhone 投屏");
+            // 用户在确认框点了“否”
+            Log.Write("Bonjour 未处理: " + ex.Message);
+            return false;
         }
     }
 
@@ -1249,12 +1344,14 @@ class Engine
                 { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             add.WaitForExit();
             Log.Write("防火墙规则添加结果 " + add.ExitCode);
+            if (add.ExitCode == 0) return;
         }
         catch (Exception ex)
         {
             // 用户在确认框点了“否”
             Log.Write("防火墙规则未添加: " + ex.Message);
         }
+        MessageBox.Show("没有放行网络，手机可能连不上这台电脑。\n重新打开本程序可以再次设置。", "iPhone 投屏");
     }
 
     static void KillStale(string exe)
